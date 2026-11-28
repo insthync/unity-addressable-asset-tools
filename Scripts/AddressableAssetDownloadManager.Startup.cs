@@ -14,6 +14,11 @@ namespace Insthync.AddressableAssetTools
 {
     public partial class AddressableAssetDownloadManager
     {
+        // Warmed shader variant collections stay loaded for the app lifetime too: releasing one can unload its shaders
+        // (and their compiled programs) when no loaded content uses them yet, which undoes the warm up.
+        private static readonly List<AsyncOperationHandle<ShaderVariantCollection>> s_retainedShaderVariantHandles =
+            new List<AsyncOperationHandle<ShaderVariantCollection>>();
+
 #if UNITY_6000_0_OR_NEWER
         // Warmed graphics state collections stay loaded for the app lifetime. Releasing them could
         // unload their shader bundles before first use and discard the compiled programs/pipelines.
@@ -157,6 +162,7 @@ namespace Insthync.AddressableAssetTools
         private async UniTask WarmUpStartupShaders(object key, CancellationToken cancellationToken)
         {
             AsyncOperationHandle<ShaderVariantCollection> handle = default;
+            bool retained = false;
             var clock = System.Diagnostics.Stopwatch.StartNew();
             LogDownloadMemory($"before shader collection {key}");
             try
@@ -174,6 +180,8 @@ namespace Insthync.AddressableAssetTools
                 if (!collection.isWarmedUp)
                     await WarmUpShaderVariants(collection.WarmUpProgressively,
                         Mathf.Max(1, shaderVariantsPerFrame), cancellationToken);
+                s_retainedShaderVariantHandles.Add(handle);
+                retained = true;
                 Debug.Log($"Warmed up shader variant collection {collection.name}");
             }
             catch (OperationCanceledException)
@@ -186,10 +194,10 @@ namespace Insthync.AddressableAssetTools
             }
             finally
             {
-                if (handle.IsValid())
+                if (!retained && handle.IsValid())
                     Addressables.Release(handle);
                 LogStartupDuration("shader collection", key, clock.ElapsedMilliseconds);
-                LogDownloadMemory($"shader collection released {key}");
+                LogDownloadMemory($"shader collection done {key}");
             }
         }
 
