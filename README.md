@@ -1,6 +1,11 @@
 # unity-addressable-asset-tools
 A collection of tools which being used for my project's addressable asset management
 
+## Remote config
+
+Released apps can move to another patch server, or load extra catalogs, through a JSON file on your
+server. See [REMOTE_CONFIG.md](REMOTE_CONFIG.md).
+
 ## Startup download memory
 
 `AddressableAssetDownloadManager` downloads all catalog bundles in batches (16 by default),
