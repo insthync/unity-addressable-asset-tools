@@ -30,7 +30,9 @@ namespace Insthync.AddressableAssetTools
 
         internal static async Task<List<IResourceLocation>> CollectDownloadBundles(
             IEnumerable<IResourceLocator> locators,
-            bool useBundleKeys)
+            bool useBundleKeys,
+            int stallTimeout = 0,
+            int retryCount = 0)
         {
             var bundles = new List<IResourceLocation>();
             var identities = new HashSet<(string, string, string)>();
@@ -69,7 +71,7 @@ namespace Insthync.AddressableAssetTools
                             {
                                 bundleKeyCount++;
                                 resolvedKeys++;
-                                CollectBundleLocations(locations, pending, visited, identities, bundles);
+                                CollectBundleLocations(locations, pending, visited, identities, bundles, stallTimeout, retryCount);
                             }
                         }
                         if (budget.ElapsedMilliseconds >= 2)
@@ -86,7 +88,7 @@ namespace Insthync.AddressableAssetTools
                         keyCount++;
                         resolvedKeys++;
                         if (locator.Locate(key, null, out IList<IResourceLocation> locations))
-                            CollectBundleLocations(locations, pending, visited, identities, bundles);
+                            CollectBundleLocations(locations, pending, visited, identities, bundles, stallTimeout, retryCount);
                         if (budget.ElapsedMilliseconds >= 2)
                         {
                             await UniTask.Yield();
@@ -106,7 +108,9 @@ namespace Insthync.AddressableAssetTools
             Stack<IResourceLocation> pending,
             HashSet<IResourceLocation> visited,
             HashSet<(string, string, string)> identities,
-            List<IResourceLocation> bundles)
+            List<IResourceLocation> bundles,
+            int stallTimeout,
+            int retryCount)
         {
             for (int i = 0; i < locations.Count; i++)
                 pending.Push(locations[i]);
@@ -127,7 +131,7 @@ namespace Insthync.AddressableAssetTools
                             // downloads so a single bundle cannot expand the whole batch again.
                             var bundleLocation = new ResourceLocationBase(location.PrimaryKey,
                                 location.InternalId, location.ProviderId, location.ResourceType);
-                            bundleLocation.Data = options;
+                            bundleLocation.Data = CreateDownloadOptions(options, stallTimeout, retryCount);
                             downloadLocation = bundleLocation;
                         }
                         bundles.Add(downloadLocation);
@@ -139,6 +143,26 @@ namespace Insthync.AddressableAssetTools
                         pending.Push(location.Dependencies[i]);
                 }
             }
+        }
+
+        private static AssetBundleRequestOptions CreateDownloadOptions(AssetBundleRequestOptions options, int stallTimeout, int retryCount)
+        {
+            // Copy, the options in the catalog are also used to load bundles after the download.
+            return new AssetBundleRequestOptions()
+            {
+                Hash = options.Hash,
+                Crc = options.Crc,
+                BundleName = options.BundleName,
+                BundleSize = options.BundleSize,
+                AssetLoadMode = options.AssetLoadMode,
+                ChunkedTransfer = options.ChunkedTransfer,
+                RedirectLimit = options.RedirectLimit,
+                UseCrcForCachedBundle = options.UseCrcForCachedBundle,
+                UseUnityWebRequestForLocalBundles = options.UseUnityWebRequestForLocalBundles,
+                ClearOtherCachedVersionsWhenLoaded = options.ClearOtherCachedVersionsWhenLoaded,
+                Timeout = options.Timeout > 0 ? options.Timeout : stallTimeout,
+                RetryCount = options.RetryCount > 0 ? options.RetryCount : retryCount,
+            };
         }
 
         internal static IResourceLocation CreateDownloadSizeRoot(IList<IResourceLocation> bundles)
@@ -173,6 +197,8 @@ namespace Insthync.AddressableAssetTools
             IEnumerable<IResourceLocator> locators,
             bool useBundleKeys,
             int batchSize,
+            int stallTimeout,
+            int retryCount,
             Action onFileSizeRetrieving,
             AddressableAssetFileSizeDelegate onFileSizeRetrieved,
             Action onDepsDownloading,
@@ -184,7 +210,7 @@ namespace Insthync.AddressableAssetTools
             try
             {
                 onFileSizeRetrieving?.Invoke();
-                bundles = await CollectDownloadBundles(locators, useBundleKeys);
+                bundles = await CollectDownloadBundles(locators, useBundleKeys, stallTimeout, retryCount);
                 LogDownloadMemory("bundle plan ready");
                 long totalBytes = await GetBundleDownloadSize(bundles);
                 LogDownloadMemory("download size ready");

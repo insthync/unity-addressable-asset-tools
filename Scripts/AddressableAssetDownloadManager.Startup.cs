@@ -26,34 +26,30 @@ namespace Insthync.AddressableAssetTools
             new List<AsyncOperationHandle<GraphicsStateCollection>>();
 #endif
 
-        private async UniTask<bool> InitializeStartupAssets(CancellationToken cancellationToken)
+        private async UniTask InitializeStartupAssets(CancellationToken cancellationToken)
         {
             AsyncOperationHandle<AddressableAssetDownloadManagerSettings> handle = default;
             try
             {
                 Debug.Log("Read addressable asset download manager settings.");
-                AddressableAssetDownloadManagerSettings settings;
-                try
+                AddressableAssetDownloadManagerSettings settings = null;
+                await RunStep(AddressableAssetDownloadStep.LoadSettings, async () =>
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
                     handle = settingsAssetReference.LoadAssetAsync();
                     await handle.Task;
                     cancellationToken.ThrowIfCancellationRequested();
                     if (handle.Status != AsyncOperationStatus.Succeeded || handle.Result == null)
-                        throw handle.OperationException ?? new Exception("Unable to load addressable startup settings.");
+                    {
+                        Exception exception = handle.OperationException ?? new Exception("Unable to load addressable startup settings.");
+                        AsyncOperationStatus status = handle.Status;
+                        // The asset reference refuses to load again until its failed handle is released
+                        settingsAssetReference.ReleaseAsset();
+                        handle = default;
+                        onUnableToLoadSettings?.Invoke(status, exception);
+                        throw exception;
+                    }
                     settings = handle.Result;
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogError($"Unable to load settings {ex.Message}\n{ex.StackTrace}");
-                    AsyncOperationStatus status = handle.IsValid() ? handle.Status : AsyncOperationStatus.Failed;
-                    onUnableToLoadSettings.Invoke(status, ex);
-                    return false;
-                }
+                }, cancellationToken);
 
                 LogDownloadMemory("settings loaded");
                 IList<AssetReference> initialObjects = settings.InitialObjects;
@@ -61,12 +57,13 @@ namespace Insthync.AddressableAssetTools
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     AssetReference asset = initialObjects[i];
-                    if (asset == null)
+                    if (asset == null || !asset.RuntimeKeyIsValid())
                     {
-                        Debug.LogWarning($"Null initial object {i}, skipping...");
+                        Debug.LogWarning($"Null or unassigned initial object {i}, skipping...");
                         continue;
                     }
-                    await InitializeStartupObject(asset.RuntimeKey, cancellationToken);
+                    await RunStep(AddressableAssetDownloadStep.InitializeObject,
+                        () => InitializeStartupObject(asset.RuntimeKey, cancellationToken), cancellationToken);
                     // Give Unity a frame between object activations, including cached loads.
                     await UniTask.DelayFrame(1, cancellationToken: cancellationToken);
                 }
@@ -107,7 +104,6 @@ namespace Insthync.AddressableAssetTools
                 }
                 LogDownloadMemory("graphics state warmup ready");
 #endif
-                return true;
             }
             finally
             {
@@ -148,7 +144,8 @@ namespace Insthync.AddressableAssetTools
             {
                 Debug.LogError($"Unable to initialize {key} {ex.Message}\n{ex.StackTrace}");
                 AsyncOperationStatus status = handle.IsValid() ? handle.Status : AsyncOperationStatus.Failed;
-                onUnableToInitialObject.Invoke(key, status, ex);
+                onUnableToInitialObject?.Invoke(key, status, ex);
+                throw;
             }
             finally
             {

@@ -1,6 +1,5 @@
 #if !DISABLE_ADDRESSABLES
 using Cysharp.Threading.Tasks;
-using Newtonsoft.Json;
 using System.Collections;
 using System.Collections.Generic;
 using System.Threading.Tasks;
@@ -8,11 +7,9 @@ using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.AddressableAssets;
 using UnityEngine.AddressableAssets.Initialization;
-using UnityEngine.AddressableAssets.ResourceLocators;
 using UnityEngine.ResourceManagement.AsyncOperations;
 using UnityEngine.ResourceManagement.ResourceProviders;
 using UnityEngine.SceneManagement;
-using UnityEngine.Networking;
 using System.IO;
 
 namespace Insthync.AddressableAssetTools
@@ -53,6 +50,8 @@ namespace Insthync.AddressableAssetTools
         public int TotalCount { get; protected set; } = 0;
         public string CachedClientConfigPath => Path.Combine(Application.persistentDataPath, cachedClientConfigFileName);
 
+        // Unity would create an empty instance for a serialized field, which hides that the config is not available
+        [System.NonSerialized]
         public AddressableRemoteConfig _remoteConfig;
 
         private async void Start()
@@ -78,67 +77,7 @@ namespace Insthync.AddressableAssetTools
             await UniTask.Yield(cancellationToken);
             onStart?.Invoke();
 
-            if (!string.IsNullOrWhiteSpace(remoteConfigUrl))
-            {
-                string url;
-                if (!remoteConfigUrl.Contains("?"))
-                    url = $"{remoteConfigUrl}?";
-                else
-                    url = $"{remoteConfigUrl}&";
-
-                url += $"time={System.DateTime.Now.Ticks / System.TimeSpan.TicksPerMillisecond}";
-                url += $"&platform={Application.platform}";
-                url += $"&version={Application.version}";
-                url += $"&unity_version={Application.unityVersion}";
-
-                using (UnityWebRequest webRequest = UnityWebRequest.Get(url))
-                {
-                    webRequest.SetRequestHeader("User-Agent", $"{Application.identifier}/{Application.version} (Unity {Application.unityVersion}; {Application.platform})");
-
-                    UnityWebRequestAsyncOperation ayncOp = webRequest.SendWebRequest();
-                    do
-                    {
-                        await Task.Yield();
-                    } while (!ayncOp.isDone);
-                    if (webRequest.result == UnityWebRequest.Result.Success)
-                    {
-                        string dataAsJson = webRequest.downloadHandler.text;
-                        Debug.Log($"Found addressable remote config. {dataAsJson}");
-                        try
-                        {
-                            _remoteConfig = JsonConvert.DeserializeObject<AddressableRemoteConfig>(dataAsJson);
-                            File.WriteAllText(CachedClientConfigPath, dataAsJson);
-                        }
-                        catch (System.Exception ex)
-                        {
-                            _remoteConfig = null;
-                            Debug.LogError($"Unable to read remote config data {ex.Message}\n{ex.StackTrace}");
-                        }
-                    }
-                    else
-                    {
-                        Debug.LogError($"Not found addressable remote config. ({url}) ({webRequest.error})");
-                    }
-                }
-            }
-
-            if (_remoteConfig == null)
-            {
-                // Try to read from cached local file
-                if (File.Exists(CachedClientConfigPath))
-                {
-                    try
-                    {
-                        string cachedJson = File.ReadAllText(CachedClientConfigPath);
-                        _remoteConfig = JsonConvert.DeserializeObject<AddressableRemoteConfig>(cachedJson);
-                    }
-                    catch (System.Exception ex)
-                    {
-                        _remoteConfig = null;
-                        Debug.LogError($"Unable to read cached config data {ex.Message}\n{ex.StackTrace}");
-                    }
-                }
-            }
+            await LoadRemoteConfig(cancellationToken);
 
             if (_remoteConfig != null && _remoteConfig.replaceRuntimeProperties != null)
             {
@@ -148,111 +87,36 @@ namespace Insthync.AddressableAssetTools
                 }
             }
 
-            Debug.Log("Initializing addressable.");
-            AsyncOperationHandle<IResourceLocator> initialResourceLocatorHandle = Addressables.InitializeAsync(false);
-            try
-            {
-                await initialResourceLocatorHandle.Task;
-            }
-            finally
-            {
-                if (initialResourceLocatorHandle.IsValid())
-                    Addressables.Release(initialResourceLocatorHandle);
-            }
-
+            SetupCatalogTimeouts();
+            await RunStep(AddressableAssetDownloadStep.Initialize, InitializeAddressables, cancellationToken);
             LogDownloadMemory("initialized");
 
-            if (_remoteConfig != null && _remoteConfig.catalogUrls != null)
-            {
-                Debug.Log($"Reading remote config and catalogs.");
-                foreach (string catalogUrl in _remoteConfig.catalogUrls)
-                {
-                    string url;
-                    if (!catalogUrl.Contains("?"))
-                        url = $"{catalogUrl}?time={System.DateTime.Now.Ticks / System.TimeSpan.TicksPerMillisecond}";
-                    else
-                        url = $"{catalogUrl}&time={System.DateTime.Now.Ticks / System.TimeSpan.TicksPerMillisecond}";
-                    AsyncOperationHandle<IResourceLocator> handle = Addressables.LoadContentCatalogAsync(url, false);
-                    try
-                    {
-                        await handle.Task;
-                    }
-                    finally
-                    {
-                        if (handle.IsValid())
-                            Addressables.Release(handle);
-                    }
-                }
-            }
-
-            Debug.Log("Checking for catalog updates.");
-            List<string> catalogToUpdates = null;
-            AsyncOperationHandle<List<string>> checkForCatalogUpdatesHandle = Addressables.CheckForCatalogUpdates(false);
-            try
-            {
-                await checkForCatalogUpdatesHandle.Task;
-                if (checkForCatalogUpdatesHandle.Status != AsyncOperationStatus.Succeeded)
-                    onUnableToCheckForCatalogUpdates.Invoke(checkForCatalogUpdatesHandle.Status, checkForCatalogUpdatesHandle.OperationException);
-                else
-                    catalogToUpdates = new List<string>(checkForCatalogUpdatesHandle.Result);
-            }
-            catch (System.Exception ex)
-            {
-                Debug.LogError($"Unable to check for catalog updates {ex.Message}\n{ex.StackTrace}");
-                onUnableToCheckForCatalogUpdates.Invoke(checkForCatalogUpdatesHandle.Status, ex);
-            }
-            if (checkForCatalogUpdatesHandle.IsValid())
-                Addressables.Release(checkForCatalogUpdatesHandle);
-
-            if (catalogToUpdates != null && catalogToUpdates.Count > 0)
-            {
-                AsyncOperationHandle<List<IResourceLocator>> updateHandle = Addressables.UpdateCatalogs(true, catalogToUpdates, false);
-                try
-                {
-                    await updateHandle.Task;
-                    if (updateHandle.Status != AsyncOperationStatus.Succeeded)
-                        onUnableToUpdateCatalogs.Invoke(catalogToUpdates, updateHandle.Status, updateHandle.OperationException);
-                }
-                catch (System.Exception ex)
-                {
-                    Debug.LogError($"Unable to check for catalog updates {ex.Message}\n{ex.StackTrace}");
-                    onUnableToUpdateCatalogs.Invoke(catalogToUpdates, updateHandle.Status, ex);
-                }
-                if (updateHandle.IsValid())
-                    Addressables.Release(updateHandle);
-            }
+            await RunStep(AddressableAssetDownloadStep.UpdateCatalogs, UpdateCatalogs, cancellationToken);
             AddressableAssetsManager.ClearResourceLocationCache();
             LogDownloadMemory("catalogs ready");
 
             // Resolve only bundle metadata, instead of expanding every asset alias.
             Debug.Log("Start assets downloading...");
             TotalCount = 1;
-            try
-            {
-                await DownloadAllBundles(
-                    Addressables.ResourceLocators,
-                    useBundleKeysForBuiltInCatalogs,
-                    Mathf.Max(1, downloadBatchSize),
-                    OnFileSizeRetrieving,
-                    OnFileSizeRetrieved,
-                    OnDepsDownloading,
-                    OnDepsFileDownloading,
-                    OnDepsDownloaded,
-                    OnDepsDownloadError);
-            }
-            catch (System.Exception ex)
-            {
-                Debug.LogException(ex);
-                return;
-            }
+            await RunStep(AddressableAssetDownloadStep.DownloadBundles, async () => await DownloadAllBundles(
+                Addressables.ResourceLocators,
+                useBundleKeysForBuiltInCatalogs,
+                Mathf.Max(1, downloadBatchSize),
+                bundleStallTimeout,
+                bundleRetryCount,
+                OnFileSizeRetrieving,
+                OnFileSizeRetrieved,
+                OnDepsDownloading,
+                OnDepsFileDownloading,
+                OnDepsDownloaded,
+                null), cancellationToken);
             LoadedCount++;
 
             await UniTask.Yield();
             onDownloadedAll?.Invoke();
 
             cancellationToken.ThrowIfCancellationRequested();
-            if (!await InitializeStartupAssets(cancellationToken))
-                return;
+            await InitializeStartupAssets(cancellationToken);
             await UniTask.DelayFrame(1, cancellationToken: cancellationToken);
             LogDownloadMemory("startup complete");
             onEnd?.Invoke();
